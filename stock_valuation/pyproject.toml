@@ -1,0 +1,13 @@
+[project]
+name = "stock-valuation"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "numpy>=2.4.6",
+    "pandas>=3.0.3",
+    "requests>=2.34.2",
+    "tabulate>=0.10.0",
+    "lxml>=5.0.0",
+]

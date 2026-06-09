@@ -1,0 +1,21 @@
+# UV / Python virtual environment
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Environment variables (secrets)
+.env
+.env.*
+
+# UV cache
+.uv/
+
+# Python dist / build artifacts
+dist/
+build/
+*.egg-info/
+
+# OS
+.DS_Store
+Thumbs.db
