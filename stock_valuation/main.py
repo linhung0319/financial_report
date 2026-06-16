@@ -2,21 +2,25 @@ import io
 import time
 import requests
 import pandas as pd
-import numpy as np
 
 # ============================================================
-# 資料來源：stockanalysis.com 的季度財務比率頁面
-#   https://stockanalysis.com/stocks/<ticker>/financials/ratios/?p=quarterly
-# 取代原本已停用的 FMP API。
+# 資料來源：stockanalysis.com（全部美金計價，TSM 自動抓美股 ADR）
 #
-# 估值方法（與使用者確認）：
-#   1. 目前股價       ← 表格 "Last Close Price" 的 Current 欄
-#   2. 當前 Forward PE ← 表格 "Forward PE" 的 Current 欄
-#   3. Forward EPS    = 目前股價 / 當前 Forward PE
-#   4. 歷史 PE 區間    ← 表格 "PE Ratio"（trailing）各季度值的 20/50/80 百分位
-#   5. 便宜/合理/昂貴價 = Forward EPS × 各百分位 PE
-# 全部資料皆來自同一個美股來源（美金計價），TSM 會自動抓到美股 ADR。
+# 估值方法（可解釋、前瞻到明年的「合理價區間」）— 兩者並列 + 綜合訊號：
+#   (A) 分析師 12 個月目標價區間（低 / 中 / 高）
+#   (B) 基本面：Forward EPS × 成長合理 PE（PEG 概念：成長 g% ⇒ 合理約 g 倍）
+#   綜合合理價 = (A 中位數 + B 合理價) 平均；可買價 = 合理價 ×(1 - 安全邊際)
+# 取代舊的「歷史 PE 百分位」法（百分位混合了不同估值時期，無法描述明年）。
 # ============================================================
+
+# ---- 可調整參數 ----
+MARGIN_OF_SAFETY = 0.25   # 安全邊際：現價需低於合理價 25%+ 才算「可買」
+PEG_FACTOR = 1.0          # 成長合理 PE = 成長率% × 此係數（1.0 = 經典 PEG）
+PE_FLOOR = 10.0           # 合理 PE 下限
+PE_CAP = 40.0             # 合理 PE 上限
+BAND = 0.20               # 基本面合理價上下各 ±20% 形成區間
+GROWTH_MAX_VALID = 150.0  # 成長率超過此值視為不可靠（景氣循環股如 MU），改用分析師端
+                          # （PE 已被 PE_CAP 上限保護，故一般高成長股仍可採用基本面）
 
 # 目標股票清單 (共 19 檔)
 target_tickers = [
@@ -33,37 +37,52 @@ HEADERS = {
 }
 
 
+# ------------------------------------------------------------
+# 解析小工具
+# ------------------------------------------------------------
+def _to_float(value):
+    """把字串 (可能含逗號、'-'、'n/a'、'%') 轉成 float；無法轉換回 None。"""
+    if value is None:
+        return None
+    s = str(value).strip().replace(",", "").replace("%", "")
+    if s in ("", "-", "—", "n/a", "N/A", "nan", "NaN", "Pro", "Upgrade"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _money_to_float(value):
+    """把 '$1,750' 之類字串轉成 float。"""
+    if value is None:
+        return None
+    return _to_float(str(value).replace("$", ""))
+
+
+# ------------------------------------------------------------
+# 資料抓取
+# ------------------------------------------------------------
 def fetch_ratios_table(ticker):
-    """
-    抓取並解析 stockanalysis.com 的季度財務比率表。
-    回傳一個以「列名」(例如 'PE Ratio') 為 index 的 DataFrame；失敗則回 None。
-    """
-    slug = ticker.lower().replace("-", ".")  # 例如 BRK-B -> brk.b
+    """抓季度比率表，回傳以列名為 index 的 DataFrame（主要為了取目前股價）；失敗回 None。"""
+    slug = ticker.lower().replace("-", ".")
     url = f"https://stockanalysis.com/stocks/{slug}/financials/ratios/?p=quarterly"
     try:
         res = requests.get(url, headers=HEADERS, timeout=20)
         if res.status_code != 200:
-            print(f"⚠️ {ticker} 頁面回應 {res.status_code}，跳過。")
             return None
         tables = pd.read_html(io.StringIO(res.text))
         if not tables:
-            print(f"⚠️ {ticker} 頁面找不到資料表，跳過。")
             return None
         df = tables[0]
-        # 第一欄是列名 (例如 'PE Ratio')，設為 index 方便用列名取值
         return df.set_index(df.columns[0])
-    except Exception as e:
-        print(f"❌ 抓取 {ticker} 時發生錯誤: {e}")
+    except Exception:
         return None
 
 
 def fetch_overview(ticker):
-    """
-    從 stockanalysis 的 overview API 取得即時摘要 (forwardPE / peRatio 等)。
-    主要當作 Forward PE 的備援來源 (外國公司/ADR 的比率表常常缺 'Forward PE' 這一列)。
-    回傳 dict；失敗回 {}。
-    """
-    api_ticker = ticker.replace("-", ".").upper()  # 例如 BRK-B -> BRK.B
+    """overview API：取得 forwardPE / peRatio / 評等 / 歷史成長等；失敗回 {}。"""
+    api_ticker = ticker.replace("-", ".").upper()
     url = f"https://stockanalysis.com/api/symbol/s/{api_ticker}/overview"
     try:
         res = requests.get(url, headers=HEADERS, timeout=20)
@@ -74,166 +93,213 @@ def fetch_overview(ticker):
     return {}
 
 
-def _to_float(value):
-    """把表格字串 (可能含逗號、'-'、'n/a'、'%') 轉成 float；無法轉換回 None。"""
-    if value is None:
-        return None
-    s = str(value).strip().replace(",", "").replace("%", "")
-    if s in ("", "-", "—", "n/a", "N/A", "nan", "NaN"):
-        return None
+def fetch_forecast(ticker):
+    """
+    抓 forecast 頁面，回傳分析師目標價(低/中/高) 與 預估 EPS 成長%。
+    以「表格內容」定位（不依賴固定索引）。缺值的欄位回 None。
+    """
+    slug = ticker.lower().replace("-", ".")
+    url = f"https://stockanalysis.com/stocks/{slug}/forecast/"
+    out = {"target_low": None, "target_median": None, "target_high": None, "eps_growth": None}
     try:
-        return float(s)
-    except ValueError:
-        return None
+        res = requests.get(url, headers=HEADERS, timeout=20)
+        if res.status_code != 200:
+            return out
+        tables = pd.read_html(io.StringIO(res.text))
+    except Exception:
+        return out
+
+    for t in tables:
+        if isinstance(t.columns, pd.MultiIndex):
+            continue  # 我們需要的兩張表都是單層欄位
+        cols = [str(c) for c in t.columns]
+        first_col = t.columns[0]
+        col0_vals = t[first_col].astype(str).tolist()
+
+        # (1) 分析師目標價表：有 Low / High 欄，且有一列叫 'Price'
+        if "Low" in cols and "High" in cols and "Price" in col0_vals:
+            row = t[t[first_col].astype(str) == "Price"].iloc[0]
+            out["target_low"] = _money_to_float(row.get("Low"))
+            out["target_high"] = _money_to_float(row.get("High"))
+            out["target_median"] = (
+                _money_to_float(row.get("Median")) or _money_to_float(row.get("Average"))
+            )
+
+        # (2) EPS 成長表：第一欄叫 'EPS Growth'，取 'Avg' 列、最近年度(第2欄)
+        if str(first_col) == "EPS Growth":
+            sub = t[t[first_col].astype(str) == "Avg"]
+            if not sub.empty and t.shape[1] >= 2:
+                out["eps_growth"] = _to_float(sub.iloc[0, 1])
+
+    return out
 
 
 def _current_value(df, row_label):
-    """取得某一列在 'Current' 欄的數值。"""
-    if row_label not in df.index:
+    """取得比率表某一列在 'Current' 欄的數值。"""
+    if df is None or row_label not in df.index:
         return None
     row = df.loc[row_label]
     for col in df.columns:
-        # 欄位是 MultiIndex，第一層是期別 ('Current'、'Q3 2026' ...)
         level0 = col[0] if isinstance(col, tuple) else col
         if level0 == "Current":
             return _to_float(row[col])
     return None
 
 
-def _historical_values(df, row_label):
-    """取得某一列「所有季度」(排除 Current) 的數值清單。"""
-    if row_label not in df.index:
-        return []
-    row = df.loc[row_label]
-    values = []
-    for col in df.columns:
-        level0 = col[0] if isinstance(col, tuple) else col
-        if level0 == "Current":
-            continue
-        v = _to_float(row[col])
-        if v is not None:
-            values.append(v)
-    return values
+# ------------------------------------------------------------
+# 估值計算
+# ------------------------------------------------------------
+def _fmt(x):
+    return round(x, 2) if isinstance(x, (int, float)) else "n/a"
 
 
 def get_stock_valuation(ticker):
-    """依 stockanalysis.com 資料計算單一股票的估值區間。"""
     df = fetch_ratios_table(ticker)
-    if df is None:
-        return None
+    overview = fetch_overview(ticker)
+    forecast = fetch_forecast(ticker)
 
+    # 目前股價（比率表 Current 欄）
     current_price = _current_value(df, "Last Close Price")
-    forward_pe = _current_value(df, "Forward PE")
-    current_pe = _current_value(df, "PE Ratio")
-
-    # 外國公司/ADR (例如 TSM、BRK.B、ASML) 的比率表常缺 'Forward PE' 這一列，
-    # 改用 overview API 的 forwardPE 作為備援。
-    if not forward_pe or forward_pe <= 0:
-        overview = fetch_overview(ticker)
-        forward_pe = _to_float(overview.get("forwardPE")) or forward_pe
-        if not current_pe:
-            current_pe = _to_float(overview.get("peRatio"))
-
     if not current_price:
-        print(f"⚠️ {ticker} 缺乏有效股價，跳過計算。")
+        print(f"⚠️ {ticker} 缺乏有效股價，跳過。")
         return None
+
+    # Forward PE（比率表優先，缺則用 overview）
+    forward_pe = _current_value(df, "Forward PE")
     if not forward_pe or forward_pe <= 0:
-        print(f"⚠️ {ticker} 缺乏有效 Forward PE，無法推算 Forward EPS，跳過。")
+        forward_pe = _to_float(overview.get("forwardPE"))
+
+    # Forward EPS = 股價 / Forward PE
+    fwd_eps = current_price / forward_pe if (forward_pe and forward_pe > 0) else None
+
+    # 預估 EPS 成長%（forecast 優先，缺則用 overview 最近一年歷史成長）
+    g = forecast.get("eps_growth")
+    if g is None:
+        chart = overview.get("financialChart") or []
+        if chart:
+            g = _to_float(chart[-1].get("earningsGrowth"))
+
+    # (B) 基本面合理價：Forward EPS × 成長合理 PE（PEG）
+    fund_fair = fund_low = fund_high = None
+    justified_pe = None
+    if fwd_eps and g is not None and 0 < g <= GROWTH_MAX_VALID:
+        justified_pe = min(max(g * PEG_FACTOR, PE_FLOOR), PE_CAP)
+        fund_fair = fwd_eps * justified_pe
+        fund_low = fund_fair * (1 - BAND)
+        fund_high = fund_fair * (1 + BAND)
+
+    # (A) 分析師目標價區間
+    t_low = forecast.get("target_low")
+    t_med = forecast.get("target_median")
+    t_high = forecast.get("target_high")
+
+    # 綜合（兩者並列取平均）
+    fair_parts = [x for x in (fund_fair, t_med) if x]
+    if not fair_parts:
+        print(f"⚠️ {ticker} 缺乏估值依據（無 Forward PE/成長率，也無分析師目標），跳過。")
         return None
+    fair = sum(fair_parts) / len(fair_parts)
 
-    # Forward EPS = 股價 / 當前 Forward PE
-    forward_eps = current_price / forward_pe
+    low_parts = [x for x in (fund_low, t_low) if x]
+    high_parts = [x for x in (fund_high, t_high) if x]
+    range_low = sum(low_parts) / len(low_parts) if low_parts else None
+    range_high = sum(high_parts) / len(high_parts) if high_parts else None
 
-    # 建立歷史 PE 區間 (使用 'PE Ratio' 這一排，並清除極端異常值)
-    pe_list = [pe for pe in _historical_values(df, "PE Ratio") if 2.0 < pe < 120.0]
+    buy_price = fair * (1 - MARGIN_OF_SAFETY)
+    upside = (fair - current_price) / current_price * 100
 
-    # 若有效季度太少，優雅降級：以當前 PE 為基準展開安全邊際
-    if len(pe_list) < 3:
-        base_pe = current_pe if (current_pe and 2.0 < current_pe < 120.0) else 25.0
-        pe_list = [base_pe * 0.75, base_pe, base_pe * 1.25]
-
-    # 計算 20%、50%、80% 的歷史本益比百分位數
-    pe_20 = np.percentile(pe_list, 20)
-    pe_50 = np.percentile(pe_list, 50)
-    pe_80 = np.percentile(pe_list, 80)
-
-    # 以 Forward EPS 還原出三大估值價位 (便宜、合理、昂貴)
-    cheap_price = forward_eps * pe_20
-    fair_price = forward_eps * pe_50
-    expensive_price = forward_eps * pe_80
-
-    # 判定當前股價所處的位階
-    if current_price < cheap_price:
-        status = "🟢 偏低 (低於便宜價)"
-    elif cheap_price <= current_price < fair_price:
-        status = "🔵 合理-偏低區間"
-    elif fair_price <= current_price < expensive_price:
-        status = "🟡 偏高-合理區間"
+    # 綜合訊號
+    if current_price < buy_price:
+        signal = "🟢 可買 (低於合理價25%+)"
+    elif current_price < fair:
+        signal = "🔵 接近合理 (可分批/觀望)"
+    elif range_high and current_price < range_high:
+        signal = "🟡 偏貴"
     else:
-        status = "🔴 偏高 (高於昂貴價)"
+        signal = "🔴 過貴"
+
+    # 分析師目標價顯示字串
+    if t_low and t_med and t_high:
+        analyst_str = f"{t_low:.0f} / {t_med:.0f} / {t_high:.0f}"
+    else:
+        analyst_str = "n/a"
 
     return {
         "股票代號": ticker,
-        "目前股價": round(current_price, 2),
-        "Forward PE": round(forward_pe, 2),
-        "Forward EPS": round(forward_eps, 2),
-        "便宜價 (20%)": round(cheap_price, 2),
-        "合理價 (50%)": round(fair_price, 2),
-        "昂貴價 (80%)": round(expensive_price, 2),
-        "目前位階評估": status,
+        "目前股價": _fmt(current_price),
+        "Forward EPS": _fmt(fwd_eps) if fwd_eps else "n/a",
+        "預估成長%": (f"{g:.1f}%" if g is not None else "n/a"),
+        "基本面合理價": _fmt(fund_fair) if fund_fair else "n/a",
+        "分析師目標(低/中/高)": analyst_str,
+        "綜合合理價": _fmt(fair),
+        "估值區間": (f"{range_low:.0f} ~ {range_high:.0f}"
+                     if (range_low and range_high) else "n/a"),
+        "可買價(MoS25%)": _fmt(buy_price),
+        "距合理價%": f"{upside:+.0f}%",
+        "評等": overview.get("analysts", "-"),
+        "綜合訊號": signal,
     }
 
 
-# 主程式進入點
+# ------------------------------------------------------------
+# 主程式
+# ------------------------------------------------------------
 if __name__ == "__main__":
     print("==========================================================")
-    print(" 📈 stockanalysis.com 資料源 - Forward EPS 估值自動化程式")
+    print(" 📈 前瞻式估值 (分析師目標價 + 成長合理PE) - stockanalysis.com")
     print("==========================================================")
-    print("🚀 開始從 stockanalysis.com 抓取季度本益比並計算估值...")
 
     results = []
     for ticker in target_tickers:
         print(f" 🔄 正在分析: {ticker} ...")
-        stock_data = get_stock_valuation(ticker)
-        if stock_data:
-            results.append(stock_data)
-        time.sleep(0.7)  # 禮貌性延遲，避免被擋
+        data = get_stock_valuation(ticker)
+        if data:
+            results.append(data)
+        time.sleep(0.7)  # 禮貌性延遲
 
     if not results:
-        print("❌ 未能成功獲取任何股票的數據，請確認網路連線或來源網站是否異動。")
+        print("❌ 未能成功獲取任何股票的數據。")
         exit(1)
 
-    # 轉換成 Pandas DataFrame 整理
     df = pd.DataFrame(results)
+    markdown_table = df.to_markdown(index=False)
 
-    display_cols = [
-        "股票代號", "目前股價", "Forward PE", "Forward EPS",
-        "便宜價 (20%)", "合理價 (50%)", "昂貴價 (80%)", "目前位階評估"
-    ]
-    df_display = df[display_cols]
-
-    # 轉換成標準 Markdown 表格格式
-    markdown_table = df_display.to_markdown(index=False)
-
-    # 自動將結果儲存成 Markdown 報告檔案
-    report_filename = "stockanalysis_valuation_report.md"
+    report_filename = "forward_valuation_report.md"
     with open(report_filename, "w", encoding="utf-8") as f:
-        f.write("# 📊 stockanalysis.com 資料源 - Forward EPS 估值報告\n\n")
+        f.write("# 📊 前瞻式估值報告（預測明年合理價區間）\n\n")
+        f.write("資料來源：`stockanalysis.com`（全部美金計價）。\n\n")
+        f.write("## 🧠 這份報告怎麼看（白話說明）\n\n")
         f.write(
-            "本報告資料來自 `https://stockanalysis.com/stocks/<ticker>/financials/ratios/?p=quarterly`，"
-            "全部以美金計價。\n\n"
+            "舊方法用「過去 5 年本益比的百分位」估值，但近年科技股的合理倍數變化太大"
+            "（2021 偏高 → 2022 收縮 → AI 行情），把不同時期平均起來其實無法描述明年。"
+            "因此改用**兩個前瞻、可解釋的角度**，再給一個綜合判斷：\n\n"
         )
-        f.write("**估值方法：**\n\n")
-        f.write("- `Forward EPS = 目前股價 ÷ 當前 Forward PE`\n")
-        f.write("- 取歷史「PE Ratio」(trailing) 各季度值的 20% / 50% / 80% 百分位\n")
-        f.write("- `便宜 / 合理 / 昂貴價 = Forward EPS × 各百分位 PE`\n\n")
-        f.write("### 🧭 最新估值評估一覽表\n\n")
+        f.write(
+            "- **(A) 分析師目標價（低/中/高）**：40–60 位專業分析師對未來 12 個月的「目標股價」預測，"
+            "每週更新。把它當成「市場專家覺得明年值多少」。\n"
+        )
+        f.write(
+            "- **(B) 基本面合理價 = Forward EPS × 成長合理 PE**：用 PEG 概念——"
+            "「一家每年成長 g% 的公司，大約值 g 倍本益比」。例如預估成長 20%，合理本益比就抓約 20 倍。"
+            f"（本報告用 PEG 係數 {PEG_FACTOR}，本益比上限 {PE_CAP:.0f}、下限 {PE_FLOOR:.0f}）\n"
+        )
+        f.write(
+            f"- **綜合合理價** = (A 中位數 + B 合理價) 取平均。\n"
+            f"- **可買價** = 綜合合理價 ×(1 − 安全邊際 {MARGIN_OF_SAFETY:.0%})："
+            "預留犯錯空間，現價低於這條線才視為「划算」。\n\n"
+        )
+        f.write(
+            "**訊號燈**：🟢 可買（現價低於合理價 25%+）｜🔵 接近合理（可分批/觀望）｜"
+            "🟡 偏貴｜🔴 過貴。`距合理價%` 是現價漲到合理價還有多少空間。\n\n"
+        )
+        f.write("## 🧭 估值評估一覽表\n\n")
         f.write(markdown_table)
         f.write(
-            "\n\n*備註：採用 Forward EPS 乘上歷史本益比區間。TSM 為美股 ADR (美金)，"
-            "已避免台股單位與歷史拆股誤差。*"
+            "\n\n> ⚠️ 備註：景氣循環股（如記憶體 MU）成長率忽高忽低，PEG 不準，"
+            "此時基本面欄可能顯示 n/a 而主要採用分析師目標價。"
+            "分析師目標價反映市場共識，可能偏樂觀。本報告僅供學習參考，**非投資建議**。\n"
         )
 
     print("\n=== ✨ 估值計算完成 ===")
     print(markdown_table)
-    print(f"\n💾 估值報告已成功儲存至: {report_filename}")
+    print(f"\n💾 報告已儲存至: {report_filename}")
