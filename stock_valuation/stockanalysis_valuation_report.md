@@ -1,5 +1,8 @@
 # 📊 stockanalysis.com 資料源 - Forward EPS 估值報告
 
+> ⚠️ **已棄用（DEPRECATED）**：本報告採用的是舊方法（Forward EPS × 歷史本益比百分位），已不再維護。
+> 最新方法與結果請看 **`forward_valuation_report.md`**，方法說明請看 **`valuation_methodology_explained.md`**。
+
 本報告資料來自 `https://stockanalysis.com/stocks/<ticker>/financials/ratios/?p=quarterly`，全部以美金計價。
 
 **估值方法：**

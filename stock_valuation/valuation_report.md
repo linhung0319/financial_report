@@ -1,5 +1,8 @@
 # 📊 科技與權值股 估值區間報告
 
+> ⚠️ **已棄用（DEPRECATED）**：本報告採用的是舊方法（歷史本益比百分位），已不再維護。
+> 最新方法與結果請看 **`forward_valuation_report.md`**，方法說明請看 **`valuation_methodology_explained.md`**。
+
 本報告自動生成於：`2026-06-09 11:20:39`
 系統環境：`uv` 專案環境
 
